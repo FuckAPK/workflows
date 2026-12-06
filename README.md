@@ -22,7 +22,7 @@ on:
 
 jobs:
   build:
-    uses: FuckAPK/workflows/.github/workflows/build.yml@v1
+    uses: FuckAPK/workflows/.github/workflows/build.yml@v2
     permissions:
       contents: write
     secrets: inherit
@@ -32,15 +32,24 @@ jobs:
 
 | job | runs on | needs secrets | what it does |
 |---|---|---|---|
-| `verify` | pull request, branch push, manual run on a branch | no | `./gradlew assembleDebug` - this is what gates pull requests |
-| `package` | **tag push only** (or a manual run against a tag) | yes | signs and assembles the release APK, uploads it as an artifact, and attaches it to the GitHub release |
+| `verify` | pull request, branch push, manual run on a branch | no | `./gradlew assembleDebug` (cancels superseded runs on the same PR/branch) - this is what gates pull requests |
+| `package` | **tag push only** (or a manual run against a tag) | yes | signs and assembles the release APK, uploads it as an artifact, generates grouped commit release notes, and attaches the APK to the GitHub release |
 
 The two jobs are mutually exclusive: a tag push never builds the debug variant, and a branch
 push or pull request never touches the signing secrets. `package` deliberately has no
 `needs: verify`, because a job that depends on a skipped job is skipped as well.
 
 A normal release flow is therefore: merge to `main` → `verify` turns green → push a tag →
-`package` signs the APK and publishes the GitHub release.
+`package` signs the APK and publishes the GitHub release with the commit changelog since the
+previous tag.
+
+### Release notes
+
+On tag pushes, `package` generates Markdown release notes directly from non-merge git commits
+between the previous reachable tag and `HEAD` (falling back to all commits for the first tag),
+grouped by Conventional Commits (`Breaking Changes`, `Features`, `Bug Fixes`, `Performance`,
+`Refactoring`, `Reverts`, `Documentation`, `Build & CI`, `Chores`, and `Other Changes`) with
+commit links and a `Full Changelog` compare link.
 
 ### Why it is split this way
 
@@ -57,6 +66,7 @@ A normal release flow is therefore: merge to `main` → `verify` turns green →
 
 ### Versioning of this repository
 
-Project repositories reference `@v1`, which is a floating major tag: move it when a change to
+Project repositories reference `@v2`, which is a floating major tag: move it when a change to
 these workflows should reach the projects. A floating `@main` reference would silently change
-ten repositories at once; a `@v1` tag makes that an explicit decision.
+ten repositories at once; a `@v2` tag makes that an explicit decision. `@v1` remains available
+for repositories that have not yet migrated.

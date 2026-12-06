@@ -4,7 +4,7 @@ name: Build and Release
 #
 #   jobs:
 #     build:
-#       uses: FuckAPK/workflows/.github/workflows/build.yml@v1
+#       uses: FuckAPK/workflows/.github/workflows/build.yml@v2
 #       permissions:
 #         contents: write
 #       secrets: inherit
@@ -12,9 +12,9 @@ name: Build and Release
 # Two mutually exclusive jobs:
 #
 #   pull request / branch push -> `verify`  : assembleDebug, no secrets at all
-#   tag push                   -> `package` : signed release APK + GitHub release
+#   tag push                   -> `package` : signed release APK + GitHub release with changelog
 #
-# Reference this repository as `@v1`. The tag is the floating major version: move it when a
+# Reference this repository as `@v2`. The tag is the floating major version: move it when a
 # change here should reach the projects, so that none of them has to be edited.
 
 on:
@@ -41,22 +41,27 @@ jobs:
     # Everything except tags. This is the job that gates pull requests.
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-verify-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # `versionCode` is derived from the git history.
           fetch-depth: 0
           submodules: true
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
       # Deliberately unsigned and secret-free.
       - name: Assemble debug
@@ -72,19 +77,21 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
       - name: Configure release signing
         env:
@@ -109,7 +116,7 @@ jobs:
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: apk-${{ github.run_id }}
           path: app/build/outputs/apk/release/*.apk
@@ -117,8 +124,127 @@ jobs:
           overwrite: true
           retention-days: 15
 
+      - name: Generate release notes
+        env:
+          CURRENT_TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from urllib.parse import quote
+
+          current_tag = os.environ["CURRENT_TAG"]
+          repo = os.environ["REPOSITORY"]
+          server_url = os.environ["SERVER_URL"].rstrip("/")
+          notes_path = os.environ["NOTES_PATH"]
+
+          def git(*args):
+              return subprocess.run(
+                  ["git", *args],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+              )
+
+          prev_res = git(
+              "describe", "--tags", "--abbrev=0", f"--exclude={current_tag}", "HEAD"
+          )
+          prev_tag = prev_res.stdout.strip() if prev_res.returncode == 0 else ""
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          log_res = git(
+              "log", "--no-merges", "--format=%H%x1f%h%x1f%s%x1f%b%x1e", rev_range
+          )
+          if log_res.returncode != 0:
+              raise SystemExit(log_res.stderr or "git log failed")
+
+          sections = [
+              ("breaking", "Breaking Changes"),
+              ("feat", "Features"),
+              ("fix", "Bug Fixes"),
+              ("perf", "Performance"),
+              ("refactor", "Refactoring"),
+              ("revert", "Reverts"),
+              ("docs", "Documentation"),
+              ("build", "Build & CI"),
+              ("chore", "Chores"),
+              ("other", "Other Changes"),
+          ]
+          type_map = {
+              "feat": "feat",
+              "fix": "fix",
+              "perf": "perf",
+              "refactor": "refactor",
+              "revert": "revert",
+              "docs": "docs",
+              "build": "build",
+              "ci": "build",
+              "chore": "chore",
+              "style": "chore",
+              "test": "chore",
+          }
+          grouped = {key: [] for key, _ in sections}
+
+          cc_re = re.compile(
+              r"^(?P<type>[a-zA-Z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?:\s+(?P<desc>.+)$"
+          )
+          breaking_body_re = re.compile(r"^BREAKING[ -]CHANGE:", re.MULTILINE)
+
+          for record in log_res.stdout.split("\x1e"):
+              record = record.strip("\n")
+              if not record:
+                  continue
+              parts = record.split("\x1f", 3)
+              if len(parts) < 3:
+                  continue
+              full_sha, short_sha, subject = parts[0], parts[1], parts[2].strip()
+              body = parts[3] if len(parts) > 3 else ""
+              commit_link = f"[`{short_sha}`]({server_url}/{repo}/commit/{full_sha})"
+
+              match = cc_re.match(subject)
+              is_breaking = bool(breaking_body_re.search(body))
+              if match:
+                  ctype = match.group("type").lower()
+                  scope = match.group("scope")
+                  desc = match.group("desc").strip()
+                  if match.group("bang"):
+                      is_breaking = True
+                  text = f"**{scope}:** {desc}" if scope else desc
+                  bucket = "breaking" if is_breaking else type_map.get(ctype, "other")
+              else:
+                  text = subject
+                  bucket = "breaking" if is_breaking else "other"
+
+              grouped[bucket].append(f"- {text} ({commit_link})")
+
+          blocks = []
+          for key, title in sections:
+              if grouped[key]:
+                  blocks.append(f"### {title}\n" + "\n".join(grouped[key]))
+
+          if not blocks:
+              blocks.append("No notable changes.")
+
+          if prev_tag:
+              changelog_url = (
+                  f"{server_url}/{repo}/compare/"
+                  f"{quote(prev_tag, safe='')}...{quote(current_tag, safe='')}"
+              )
+          else:
+              changelog_url = f"{server_url}/{repo}/commits/{quote(current_tag, safe='')}"
+          blocks.append(f"**Full Changelog**: {changelog_url}")
+
+          with open(notes_path, "w", encoding="utf-8") as fh:
+              fh.write("\n\n".join(blocks) + "\n")
+          PY
+
       - name: Attach APK to the GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
           files: app/build/outputs/apk/release/*.apk
+          fail_on_unmatched_files: true
